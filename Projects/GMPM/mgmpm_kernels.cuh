@@ -1120,6 +1120,14 @@ __global__ void retrieve_particle_buffer(Partition partition, Partition prev_par
 		particle_array.val(_2, particle_id) = source_bin.val(_2, source_pidib % config::G_BIN_CAPACITY);
 	}
 }
+
+__global__ void init_iota_kernel(int* array, int N) {
+	const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+	if (idx < N) {
+		array[idx] = idx;
+	}
+}
+
 //NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic, readability-magic-numbers, readability-identifier-naming, misc-definitions-in-headers)
 }// namespace mn
 
