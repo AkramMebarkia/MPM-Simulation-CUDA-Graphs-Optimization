@@ -10,6 +10,7 @@
 
 #include <MnBase/Profile/CppTimers.hpp>
 #include <MnBase/Profile/CudaTimers.cuh>
+#include <cub/device/device_select.cuh>
 #include <MnSystem/IO/ParticleIO.hpp>
 #include <array>
 #include <vector>
@@ -51,31 +52,39 @@ struct GmpmSimulator {
 	};
 
 	struct Intermediates {
-		void* base;
-
-		int* d_tmp;
 		int* active_block_marks;
 		int* destinations;
 		int* sources;
 		int* bin_sizes;
 		float* d_max_vel;
-		//NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic) Current c++ version does not yet support std::span
-		void alloc(size_t max_block_count) {
-			//NOLINTBEGIN(readability-magic-numbers) Magic numbers are variable count
-			check_cuda_errors(cudaMalloc(&base, sizeof(int) * (max_block_count * 5 + 1)));
 
-			d_tmp			   = static_cast<int*>(base);
-			active_block_marks = static_cast<int*>(static_cast<void*>(static_cast<char*>(base) + sizeof(int) * max_block_count));
-			destinations	   = static_cast<int*>(static_cast<void*>(static_cast<char*>(base) + sizeof(int) * max_block_count * 2));
-			sources			   = static_cast<int*>(static_cast<void*>(static_cast<char*>(base) + sizeof(int) * max_block_count * 3));
-			bin_sizes		   = static_cast<int*>(static_cast<void*>(static_cast<char*>(base) + sizeof(int) * max_block_count * 4));
-			d_max_vel		   = static_cast<float*>(static_cast<void*>(static_cast<char*>(base) + sizeof(int) * max_block_count * 5));
-			//NOLINTEND(readability-magic-numbers)
+		// for cub::DeviceSelect
+		void* d_cub_temp_storage = nullptr;
+		size_t cub_temp_storage_bytes = 0;
+		int* d_all_block_indices = nullptr;
+		int* d_num_selected = nullptr;
+
+		void alloc(size_t max_block_count) {
+			check_cuda_errors(cudaMalloc(&active_block_marks, sizeof(int) * max_block_count));
+			check_cuda_errors(cudaMalloc(&destinations, sizeof(int) * (max_block_count + 1)));
+			check_cuda_errors(cudaMalloc(&sources, sizeof(int) * (max_block_count + 1)));
+			check_cuda_errors(cudaMalloc(&bin_sizes, sizeof(int) * max_block_count));
+			check_cuda_errors(cudaMalloc(&d_max_vel, sizeof(float)));
+			check_cuda_errors(cudaMalloc(&d_all_block_indices, sizeof(int) * max_block_count));
+			check_cuda_errors(cudaMalloc(&d_num_selected, sizeof(int)));
 		}
-		//NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-		void dealloc() const {
+
+		void dealloc() {
 			cudaDeviceSynchronize();
-			check_cuda_errors(cudaFree(base));
+			check_cuda_errors(cudaFree(active_block_marks));
+			check_cuda_errors(cudaFree(destinations));
+			check_cuda_errors(cudaFree(sources));
+			check_cuda_errors(cudaFree(bin_sizes));
+			check_cuda_errors(cudaFree(d_max_vel));
+			check_cuda_errors(cudaFree(d_all_block_indices));
+			check_cuda_errors(cudaFree(d_num_selected));
+			if (d_cub_temp_storage)
+				check_cuda_errors(cudaFree(d_cub_temp_storage));
 		}
 		void resize(size_t max_block_count) {
 			dealloc();
@@ -452,18 +461,25 @@ struct GmpmSimulator {
 						});
 					}
 
-					//Sum up number of active buckets and calculate offsets (empty buckets are collapsed
-					exclusive_scan(exterior_block_count + 1, sources, destinations, cu_dev);
+					// Compact active block indices using cub::DeviceSelect::Flagged
+					{
+						// Run selection to get temp storage size
+						cub::DeviceSelect::Flagged(tmps.d_cub_temp_storage, tmps.cub_temp_storage_bytes, tmps.d_all_block_indices, sources, tmps.sources, tmps.d_num_selected, exterior_block_count, cu_dev.stream_compute());
+
+						// Allocate temp storage if necessary
+						if (tmps.d_cub_temp_storage == nullptr) {
+							check_cuda_errors(cudaMalloc(&tmps.d_cub_temp_storage, tmps.cub_temp_storage_bytes));
+						}
+
+						// Run selection again with allocated temp storage
+						cub::DeviceSelect::Flagged(tmps.d_cub_temp_storage, tmps.cub_temp_storage_bytes, tmps.d_all_block_indices, sources, tmps.sources, tmps.d_num_selected, exterior_block_count, cu_dev.stream_compute());
+					}
 
 					/// building new partition
 
 					//Store new bucket count
-					check_cuda_errors(cudaMemcpyAsync(partitions[(rollid + 1) % BIN_COUNT].count, destinations + exterior_block_count, sizeof(int), cudaMemcpyDefault, cu_dev.stream_compute()));
-					check_cuda_errors(cudaMemcpyAsync(&partition_block_count, destinations + exterior_block_count, sizeof(int), cudaMemcpyDefault, cu_dev.stream_compute()));
-
-					//Calculate indices of block by position
-					//floor(exterior_block_count/DEFAULT_CUDA_BLOCK_SIZE); DEFAULT_CUDA_BLOCK_SIZE
-					cu_dev.compute_launch({(exterior_block_count + DEFAULT_CUDA_BLOCK_SIZE - 1) / DEFAULT_CUDA_BLOCK_SIZE, DEFAULT_CUDA_BLOCK_SIZE}, exclusive_scan_inverse, exterior_block_count, static_cast<const int*>(destinations), sources);
+					check_cuda_errors(cudaMemcpyAsync(partitions[(rollid + 1) % BIN_COUNT].count, tmps.d_num_selected, sizeof(int), cudaMemcpyDefault, cu_dev.stream_compute()));
+					check_cuda_errors(cudaMemcpyAsync(&partition_block_count, tmps.d_num_selected, sizeof(int), cudaMemcpyDefault, cu_dev.stream_compute()));
 
 					//Reset partitions
 					partitions[(rollid + 1) % BIN_COUNT].reset_table(cu_dev.stream_compute());
@@ -732,6 +748,9 @@ struct GmpmSimulator {
 				std::cerr << "Too much exterior blocks: " << partition_block_count << std::endl;
 				std::abort();
 			}
+
+			// fill tmps.d_all_block_indices with 0, 1, 2, ...
+			cu_dev.compute_launch({(exterior_block_count + DEFAULT_CUDA_BLOCK_SIZE - 1) / DEFAULT_CUDA_BLOCK_SIZE, DEFAULT_CUDA_BLOCK_SIZE}, init_iota_kernel, tmps.d_all_block_indices, exterior_block_count);
 
 			timer.tock(fmt::format("GPU[{}] step {} init_partition", gpuid, cur_step));
 
