@@ -11,6 +11,7 @@
 #include <MnBase/Profile/CppTimers.hpp>
 #include <MnBase/Profile/CudaTimers.cuh>
 #include <MnSystem/IO/ParticleIO.hpp>
+#include <cuda_runtime.h>
 #include <array>
 #include <vector>
 
@@ -149,6 +150,13 @@ struct MgspBenchmark {
 	std::condition_variable cv_ctrl;
 	std::atomic_uint idle_count {0};
 
+	/// cuda graph
+	bool graphCreated = false;
+	std::array<cudaGraph_t, config::G_DEVICE_COUNT> graphs;
+	std::array<cudaGraphExec_t, config::G_DEVICE_COUNT> instances;
+	std::array<cudaEvent_t, config::G_DEVICE_COUNT> event_halo_ready;
+	std::array<cudaEvent_t, config::G_DEVICE_COUNT> event_transfer_done;
+
 	/// computations per substep
 	std::vector<std::function<void(int)>> init_tasks;
 	std::vector<std::function<void(int)>> loop_tasks;
@@ -178,6 +186,12 @@ struct MgspBenchmark {
 				return particle_buffer.size;
 			})
 		);
+		for (int i = 0; i < config::G_DEVICE_COUNT; ++i) {
+			auto& cu_dev = Cuda::ref_cuda_context(i);
+			cu_dev.set_context();
+			check_cuda_errors(cudaEventCreate(&event_halo_ready[i]));
+			check_cuda_errors(cudaEventCreate(&event_transfer_done[i]));
+		}
 		// tasks
 		for(int did = 0; did < config::G_DEVICE_COUNT; ++did) {
 			ths[did] = std::thread(
@@ -204,6 +218,16 @@ struct MgspBenchmark {
 		b_running = false;
 		for(auto& th: ths) {
 			th.join();
+		}
+		for (int i = 0; i < config::G_DEVICE_COUNT; ++i) {
+			auto& cu_dev = Cuda::ref_cuda_context(i);
+			cu_dev.set_context();
+			check_cuda_errors(cudaEventDestroy(event_halo_ready[i]));
+			check_cuda_errors(cudaEventDestroy(event_transfer_done[i]));
+			if (graphCreated) {
+				cudaGraphExecDestroy(instances[i]);
+				cudaGraphDestroy(graphs[i]);
+			}
 		}
 	}
 
@@ -269,12 +293,12 @@ struct MgspBenchmark {
 	template<typename CudaContext>
 	void exclusive_scan(int count, int const* const in, int* out, CudaContext& cu_dev) {
 //TODO:Not sure, what it does. Maybe remove or create names control macro for activation
-#if 1//NOLINT(readability-avoid-unconditional-preprocessor-if)
+#if 0//NOLINT(readability-avoid-unconditional-preprocessor-if)
 		auto policy = thrust::cuda::par.on(static_cast<cudaStream_t>(cu_dev.stream_compute()));
 		thrust::exclusive_scan(policy, get_device_ptr(in), get_device_ptr(in) + count, get_device_ptr(out));
 #else
 		std::size_t temp_storage_bytes = 0;
-		auto plus_op				   = [] __device__(const int& a, const int& b) {
+		auto plus_op = [] __device__(const int& a, const int& b) -> int {
 			  return a + b;
 		};
 		check_cuda_errors(cub::DeviceScan::ExclusiveScan(nullptr, temp_storage_bytes, in, out, plus_op, 0, count, cu_dev.stream_compute()));
@@ -418,113 +442,117 @@ struct MgspBenchmark {
 				fmt::print(fmt::emphasis::bold, "{} --{}--> {}, defaultDt: {}, max_vel: {}\n", cur_time, next_dt, next_time, dt_default, max_vel);
 
 				/// g2p2g
-				issue([this](int did) {
-					auto& cu_dev = Cuda::ref_cuda_context(did);
-					CudaTimer timer {cu_dev.stream_compute()};
-
-					/// check capacity
-					if(checked_counts[did][1] > 0) {
-						match(particle_bins[rollid ^ 1][did])([this, &did](auto& particle_buffer) {
-							particle_buffer.resize(DeviceAllocator {}, cur_num_active_bins[did]);
-						});
-						checked_counts[did][1]--;
-					}
-
-					timer.tick();
-					// grid
-					grid_blocks[1][did].reset(nbcount[did], cu_dev);
-					// adv map
-					check_cuda_errors(cudaMemsetAsync(partitions[rollid][did].cell_particle_counts, 0, sizeof(int) * exterior_block_count[did] * config::G_BLOCKVOLUME, cu_dev.stream_compute()));
-					// g2p2g
-					match(particle_bins[rollid][did])([this, &did, &cu_dev](const auto& particle_buffer) {
-						if(partitions[rollid][did].h_count) {
-							cu_dev.compute_launch({partitions[rollid][did].h_count, 128, (512 * 3 * 4) + (512 * 4 * 4)}, g2p2g, dt, next_dt, static_cast<const ivec3*>(partitions[rollid][did].halo_blocks), particle_buffer, get<typename std::decay_t<decltype(particle_buffer)>>(particle_bins[rollid ^ 1][did]), partitions[rollid ^ 1][did], partitions[rollid][did], grid_blocks[0][did], grid_blocks[1][did]);
+				if (!graphCreated) {
+					for (int did = 0; did < config::G_DEVICE_COUNT; ++did) {
+						auto& cu_dev = Cuda::ref_cuda_context(did);
+						cu_dev.set_context();
+						if (checked_counts[did][1] > 0) {
+							match(particle_bins[rollid ^ 1][did])([this, &did](auto& particle_buffer) {
+								particle_buffer.resize(DeviceAllocator{}, cur_num_active_bins[did]);
+							});
+							checked_counts[did][1]--;
 						}
-					});
-					cu_dev.syncStream<streamIdx::COMPUTE>();
-					timer.tock(fmt::format("GPU[{}] frame {} step {} halo_g2p2g", did, cur_frame, cur_step));
-				});
-				sync();
-
-				collect_halo_grid_blocks();
-
-				issue([this](int did) {
-					auto& cu_dev = Cuda::ref_cuda_context(did);
-					CudaTimer timer {cu_dev.stream_compute()};
-
-					timer.tick();
-					match(particle_bins[rollid][did])([this, &did, &cu_dev](const auto& particle_buffer) {
-						cu_dev.compute_launch({partition_block_count[did], 128, (512 * 3 * 4) + (512 * 4 * 4)}, g2p2g, dt, next_dt, static_cast<const ivec3*>(nullptr), particle_buffer, get<typename std::decay_t<decltype(particle_buffer)>>(particle_bins[rollid ^ 1][did]), partitions[rollid ^ 1][did], partitions[rollid][did], grid_blocks[0][did], grid_blocks[1][did]);
-					});
-					timer.tock(fmt::format("GPU[{}] frame {} step {} non_halo_g2p2g", did, cur_frame, cur_step));
-					if(checked_counts[did][0] > 0) {
-						partitions[rollid ^ 1][did].resize_partition(DeviceAllocator {}, cur_num_active_blocks[did]);
-						checked_counts[did][0]--;
 					}
-				});
-				sync();
 
-				reduce_halo_grid_blocks();
-
-				issue([this](int did) {
-					auto& cu_dev = Cuda::ref_cuda_context(did);
-					CudaTimer timer {cu_dev.stream_compute()};
-					timer.tick();
-					/// mark particle blocks
-					partitions[rollid][did].build_particle_buckets(cu_dev, exterior_block_count[did]);
-
-					int* active_block_marks = tmps[did].active_block_marks;
-					int* destinations		= tmps[did].destinations;
-					int* sources			= tmps[did].sources;
-					check_cuda_errors(cudaMemsetAsync(active_block_marks, 0, sizeof(int) * nbcount[did], cu_dev.stream_compute()));
-					/// mark grid blocks
-					cu_dev.compute_launch({(nbcount[did] * config::G_BLOCKVOLUME + 127) / 128, 128}, mark_active_grid_blocks, static_cast<uint32_t>(nbcount[did]), grid_blocks[1][did], active_block_marks);
-					cu_dev.compute_launch({(exterior_block_count[did] + 1 + 127) / 128, 128}, mark_active_particle_blocks, exterior_block_count[did] + 1, partitions[rollid][did].particle_bucket_sizes, sources);
-					exclusive_scan(exterior_block_count[did] + 1, sources, destinations, cu_dev);
-					/// building new partition
-					// block count
-					check_cuda_errors(cudaMemcpyAsync(partitions[rollid ^ 1][did].count, destinations + exterior_block_count[did], sizeof(int), cudaMemcpyDefault, cu_dev.stream_compute()));
-					check_cuda_errors(cudaMemcpyAsync(&partition_block_count[did], destinations + exterior_block_count[did], sizeof(int), cudaMemcpyDefault, cu_dev.stream_compute()));
-					cu_dev.compute_launch({(exterior_block_count[did] + 255) / 256, 256}, exclusive_scan_inverse, exterior_block_count[did], static_cast<const int*>(destinations), sources);
-					// indextable, activeKeys, particle_bucket_size, buckets
-					partitions[rollid ^ 1][did].reset_table(cu_dev.stream_compute());
-					cu_dev.syncStream<streamIdx::COMPUTE>();
-					cu_dev.compute_launch({partition_block_count[did], 128}, update_partition, static_cast<uint32_t>(partition_block_count[did]), static_cast<const int*>(sources), partitions[rollid][did], partitions[rollid ^ 1][did]);
-					// bin_offsets
-					{
-						int* bin_sizes = tmps[did].bin_sizes;
-						cu_dev.compute_launch({(partition_block_count[did] + 1 + 127) / 128, 128}, compute_bin_capacity, partition_block_count[did] + 1, static_cast<const int*>(partitions[rollid ^ 1][did].particle_bucket_sizes), bin_sizes);
-						exclusive_scan(partition_block_count[did] + 1, bin_sizes, partitions[rollid ^ 1][did].bin_offsets, cu_dev);
-						check_cuda_errors(cudaMemcpyAsync(&bincount[did], partitions[rollid ^ 1][did].bin_offsets + partition_block_count[did], sizeof(int), cudaMemcpyDefault, cu_dev.stream_compute()));
-						cu_dev.syncStream<streamIdx::COMPUTE>();
+					for (int did = 0; did < config::G_DEVICE_COUNT; ++did) {
+						auto& cu_dev = Cuda::ref_cuda_context(did);
+						cu_dev.set_context();
+						cudaStreamBeginCapture(cu_dev.stream_compute(), cudaStreamCaptureModeGlobal);
 					}
-					timer.tock(fmt::format("GPU[{}] frame {} step {} update_partition", did, cur_frame, cur_step));
 
-					/// neighboring blocks
-					timer.tick();
-					cu_dev.compute_launch({(partition_block_count[did] + 127) / 128, 128}, register_neighbor_blocks, static_cast<uint32_t>(partition_block_count[did]), partitions[rollid ^ 1][did]);
-					auto prev_neighbor_block_count = nbcount[did];
-					check_cuda_errors(cudaMemcpyAsync(&nbcount[did], partitions[rollid ^ 1][did].count, sizeof(int), cudaMemcpyDefault, cu_dev.stream_compute()));
-					cu_dev.syncStream<streamIdx::COMPUTE>();
-					timer.tock(fmt::format("GPU[{}] frame {} step {} build_partition_for_grid", did, cur_frame, cur_step));
+					for (int did = 0; did < config::G_DEVICE_COUNT; ++did) {
+						auto& cu_dev = Cuda::ref_cuda_context(did);
+						cu_dev.set_context();
 
-					/// check capacity
-					if(checked_counts[did][0] > 0) {
-						grid_blocks[0][did].resize(DeviceAllocator {}, cur_num_active_blocks[did]);
+						grid_blocks[1][did].reset(nbcount[did], cu_dev);
+						check_cuda_errors(cudaMemsetAsync(partitions[rollid][did].cell_particle_counts, 0, sizeof(int) * exterior_block_count[did] * config::G_BLOCKVOLUME, cu_dev.stream_compute()));
+
+						match(particle_bins[rollid][did])([this, &did, &cu_dev](const auto& particle_buffer) {
+							if (partitions[rollid][did].h_count) {
+								cu_dev.compute_launch({partitions[rollid][did].h_count, 128, (512 * 3 * 4) + (512 * 4 * 4)}, g2p2g, dt, next_dt, static_cast<const ivec3*>(partitions[rollid][did].halo_blocks), particle_buffer, get<typename std::decay_t<decltype(particle_buffer)>>(particle_bins[rollid ^ 1][did]), partitions[rollid ^ 1][did], partitions[rollid][did], grid_blocks[0][did], grid_blocks[1][did]);
+							}
+						});
+
+						cudaEventRecord(event_halo_ready[did], cu_dev.stream_compute());
 					}
-					/// rearrange grid blocks
-					timer.tick();
-					grid_blocks[0][did].reset(exterior_block_count[did], cu_dev);
-					cu_dev.compute_launch({prev_neighbor_block_count, config::G_BLOCKVOLUME}, copy_selected_grid_blocks, static_cast<const ivec3*>(partitions[rollid][did].active_keys), partitions[rollid ^ 1][did], static_cast<const int*>(active_block_marks), grid_blocks[1][did], grid_blocks[0][did]);
-					cu_dev.syncStream<streamIdx::COMPUTE>();
-					timer.tock(fmt::format("GPU[{}] frame {} step {} copy_grid_blocks", did, cur_frame, cur_step));
-					/// check capacity
-					if(checked_counts[did][0] > 0) {
-						grid_blocks[1][did].resize(DeviceAllocator {}, cur_num_active_blocks[did]);
-						tmps[did].resize(cur_num_active_blocks[did]);
+
+					for (int did = 0; did < config::G_DEVICE_COUNT; ++did) {
+						auto& cu_dev = Cuda::ref_cuda_context(did);
+						cu_dev.set_context();
+						for (int otherdid = 0; otherdid < config::G_DEVICE_COUNT; ++otherdid) {
+							if (otherdid != did) {
+								cudaStreamWaitEvent(cu_dev.stream_spare(otherdid), event_halo_ready[did], 0);
+								collect_halo_grid_blocks(did, 1, cu_dev.stream_spare(otherdid));
+								cudaEventRecord(Cuda::ref_cuda_context(otherdid).event_spare(did), cu_dev.stream_spare(otherdid));
+							}
+						}
 					}
-				});
-				sync();
+
+					for (int did = 0; did < config::G_DEVICE_COUNT; ++did) {
+						auto& cu_dev = Cuda::ref_cuda_context(did);
+						cu_dev.set_context();
+
+						match(particle_bins[rollid][did])([this, &did, &cu_dev](const auto& particle_buffer) {
+							cu_dev.compute_launch({partition_block_count[did], 128, (512 * 3 * 4) + (512 * 4 * 4)}, g2p2g, dt, next_dt, static_cast<const ivec3*>(nullptr), particle_buffer, get<typename std::decay_t<decltype(particle_buffer)>>(particle_bins[rollid ^ 1][did]), partitions[rollid ^ 1][did], partitions[rollid][did], grid_blocks[0][did], grid_blocks[1][did]);
+						});
+
+						if (checked_counts[did][0] > 0) {
+							partitions[rollid ^ 1][did].resize_partition(DeviceAllocator{}, cur_num_active_blocks[did]);
+							checked_counts[did][0]--;
+						}
+					}
+
+					for (int did = 0; did < config::G_DEVICE_COUNT; ++did) {
+						auto& cu_dev = Cuda::ref_cuda_context(did);
+						cu_dev.set_context();
+						for (int otherdid = 0; otherdid < config::G_DEVICE_COUNT; ++otherdid) {
+							if (otherdid != did) {
+								cudaStreamWaitEvent(cu_dev.stream_compute(), Cuda::ref_cuda_context(otherdid).event_spare(did), 0);
+								reduce_halo_grid_blocks(did, 1, cu_dev.stream_compute());
+							}
+						}
+					}
+
+					for (int did = 0; did < config::G_DEVICE_COUNT; ++did) {
+						auto& cu_dev = Cuda::ref_cuda_context(did);
+						cu_dev.set_context();
+						partitions[rollid][did].build_particle_buckets(cu_dev, exterior_block_count[did]);
+						int* active_block_marks = tmps[did].active_block_marks;
+						int* destinations = tmps[did].destinations;
+						int* sources = tmps[did].sources;
+						check_cuda_errors(cudaMemsetAsync(active_block_marks, 0, sizeof(int) * nbcount[did], cu_dev.stream_compute()));
+						cu_dev.compute_launch({(nbcount[did] * config::G_BLOCKVOLUME + 127) / 128, 128}, mark_active_grid_blocks, static_cast<uint32_t>(nbcount[did]), grid_blocks[1][did], active_block_marks);
+						cu_dev.compute_launch({(exterior_block_count[did] + 1 + 127) / 128, 128}, mark_active_particle_blocks, exterior_block_count[did] + 1, partitions[rollid][did].particle_bucket_sizes, sources);
+						exclusive_scan(exterior_block_count[did] + 1, sources, destinations, cu_dev);
+						check_cuda_errors(cudaMemcpyAsync(partitions[rollid ^ 1][did].count, destinations + exterior_block_count[did], sizeof(int), cudaMemcpyDefault, cu_dev.stream_compute()));
+						check_cuda_errors(cudaMemcpyAsync(&partition_block_count[did], destinations + exterior_block_count[did], sizeof(int), cudaMemcpyDefault, cu_dev.stream_compute()));
+						cu_dev.compute_launch({(exterior_block_count[did] + 255) / 256, 256}, exclusive_scan_inverse, exterior_block_count[did], static_cast<const int*>(destinations), sources);
+						partitions[rollid ^ 1][did].reset_table(cu_dev.stream_compute());
+						cu_dev.compute_launch({partition_block_count[did], 128}, update_partition, static_cast<uint32_t>(partition_block_count[did]), static_cast<const int*>(sources), partitions[rollid][did], partitions[rollid ^ 1][did]);
+						{
+							int* bin_sizes = tmps[did].bin_sizes;
+							cu_dev.compute_launch({(partition_block_count[did] + 1 + 127) / 128, 128}, compute_bin_capacity, partition_block_count[did] + 1, static_cast<const int*>(partitions[rollid ^ 1][did].particle_bucket_sizes), bin_sizes);
+							exclusive_scan(partition_block_count[did] + 1, bin_sizes, partitions[rollid ^ 1][did].bin_offsets, cu_dev);
+							check_cuda_errors(cudaMemcpyAsync(&bincount[did], partitions[rollid ^ 1][did].bin_offsets + partition_block_count[did], sizeof(int), cudaMemcpyDefault, cu_dev.stream_compute()));
+						}
+					}
+
+					for (int did = 0; did < config::G_DEVICE_COUNT; ++did) {
+						auto& cu_dev = Cuda::ref_cuda_context(did);
+						cu_dev.set_context();
+						cudaStreamEndCapture(cu_dev.stream_compute(), &graphs[did]);
+						cudaGraphInstantiate(&instances[did], graphs[did], NULL, NULL, 0);
+					}
+					graphCreated = true;
+				}
+
+				for (int did = 0; did < config::G_DEVICE_COUNT; ++did) {
+					cudaGraphLaunch(instances[did], Cuda::ref_cuda_context(did).stream_compute());
+				}
+				for (int did = 0; did < config::G_DEVICE_COUNT; ++did) {
+					cudaStreamSynchronize(Cuda::ref_cuda_context(did).stream_compute());
+				}
+
 
 				/// halo tag
 				halo_tagging();
@@ -647,11 +675,10 @@ struct MgspBenchmark {
 			cu_dev.compute_launch({partition_block_count[did], 128}, init_adv_bucket, static_cast<const int*>(partitions[rollid][did].particle_bucket_sizes), partitions[rollid][did].blockbuckets);
 			cu_dev.syncStream<streamIdx::COMPUTE>();
 			timer.tock(fmt::format("GPU[{}] step {} init_grid", did, cur_step));
+			collect_halo_grid_blocks(did, 0, cu_dev.stream_compute());
+			reduce_halo_grid_blocks(did, 0, cu_dev.stream_compute());
 		});
 		sync();
-
-		collect_halo_grid_blocks(0);
-		reduce_halo_grid_blocks(0);
 	}
 	//NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic, readability-magic-numbers)
 
@@ -720,59 +747,40 @@ struct MgspBenchmark {
 	}
 	//NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic, readability-magic-numbers)
 
-	void collect_halo_grid_blocks(int gid = 1) {
-		/// init halo grid blocks
-		issue([this](int did) {
-			std::vector<uint32_t> counts(config::G_DEVICE_COUNT);
-			output_halo_grid_blocks[did].init_buffer(TempAllocator {did}, output_halo_grid_blocks[did].h_counts);
-			for(int otherdid = 0; otherdid < config::G_DEVICE_COUNT; otherdid++) {
-				counts[otherdid] = (otherdid != did) ? output_halo_grid_blocks[otherdid].h_counts[did] : 0;
-			}
-			input_halo_grid_blocks[did].init_buffer(TempAllocator {did}, counts);
-		});
-		sync();
-		issue([this, gid](int did) {
-			auto& cu_dev = Cuda::ref_cuda_context(did);
-			CppTimer timer {};
-			timer.tick();
-			/// sharing local active blocks
-			for(int otherdid = 0; otherdid < config::G_DEVICE_COUNT; otherdid++) {
-				if(otherdid != did) {
-					if(output_halo_grid_blocks[did].h_counts[otherdid] > 0) {
-						auto& count = output_halo_grid_blocks[did].h_counts[otherdid];
-						cu_dev.spare_launch(otherdid, {count, config::G_BLOCKVOLUME}, collect_grid_blocks, grid_blocks[gid][did], partitions[rollid][did], output_halo_grid_blocks[did].buffers[otherdid]);
-						output_halo_grid_blocks[did].send(input_halo_grid_blocks[otherdid], did, otherdid, cu_dev.stream_spare(otherdid));
-						cu_dev.spare_event_record(otherdid);
-					} else {
-						input_halo_grid_blocks[otherdid].h_counts[did] = 0;
-					}
+	void collect_halo_grid_blocks(int did, int gid, cudaStream_t stream) {
+		auto& cu_dev = Cuda::ref_cuda_context(did);
+		/// sharing local active blocks
+		for (int otherdid = 0; otherdid < config::G_DEVICE_COUNT; otherdid++) {
+			if (otherdid != did) {
+				if (output_halo_grid_blocks[did].h_counts[otherdid] > 0) {
+					auto& count = output_halo_grid_blocks[did].h_counts[otherdid];
+					collect_grid_blocks<<<count, config::G_BLOCKVOLUME, 0, stream>>>(
+						grid_blocks[gid][did], 
+						partitions[rollid][did], 
+						output_halo_grid_blocks[did].buffers[otherdid]
+					);
+					output_halo_grid_blocks[did].send(input_halo_grid_blocks[otherdid], did, otherdid, stream);
+				} else {
+					input_halo_grid_blocks[otherdid].h_counts[did] = 0;
 				}
 			}
-			timer.tock(fmt::format("GPU[{}] step {} collect_send_halo_grid", did, cur_step));
-		});
-		sync();
+		}
 	}
 
-	void reduce_halo_grid_blocks(int gid = 1) {
-		issue([this, gid](int did) {
-			auto& cu_dev = Cuda::ref_cuda_context(did);
-			CppTimer timer {};
-			timer.tick();
-			/// receiving active blocks from other devices
-			for(int otherdid = 0; otherdid < config::G_DEVICE_COUNT; otherdid++) {
-				if(otherdid != did) {
-					if(input_halo_grid_blocks[did].h_counts[otherdid] > 0) {
-						cu_dev.spareStreamWaitForEvent(otherdid, Cuda::ref_cuda_context(otherdid).event_spare(did));
-						cu_dev.spare_launch(otherdid, {input_halo_grid_blocks[did].h_counts[otherdid], config::G_BLOCKVOLUME}, reduce_grid_blocks, grid_blocks[gid][did], partitions[rollid][did], input_halo_grid_blocks[did].buffers[otherdid]);
-						cu_dev.spare_event_record(otherdid);
-						cu_dev.computeStreamWaitForEvent(cu_dev.event_spare(otherdid));
-					}
+	void reduce_halo_grid_blocks(int did, int gid, cudaStream_t stream) {
+		auto& cu_dev = Cuda::ref_cuda_context(did);
+		/// receiving active blocks from other devices
+		for (int otherdid = 0; otherdid < config::G_DEVICE_COUNT; otherdid++) {
+			if (otherdid != did) {
+				if (input_halo_grid_blocks[did].h_counts[otherdid] > 0) {
+					reduce_grid_blocks<<<input_halo_grid_blocks[did].h_counts[otherdid], config::G_BLOCKVOLUME, 0, stream>>>(
+					grid_blocks[gid][did], 
+					partitions[rollid][did], 
+					input_halo_grid_blocks[did].buffers[otherdid]
+				);				
 				}
 			}
-			cu_dev.syncStream<streamIdx::COMPUTE>();
-			timer.tock(fmt::format("GPU[{}] step {} receive_reduce_halo_grid", did, cur_step));
-		});
-		sync();
+		}
 	}
 };
 
